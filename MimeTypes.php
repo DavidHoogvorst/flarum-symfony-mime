@@ -385,6 +385,7 @@ final class MimeTypes implements MimeTypesInterface
         'application/vnd.amazon.mobi8-ebook' => ['azw3', 'kfx'],
         'application/vnd.americandynamics.acc' => ['acc'],
         'application/vnd.amiga.ami' => ['ami'],
+        'application/vnd.anyrail' => ['any'],        
         'application/vnd.android.package-archive' => ['apk'],
         'application/vnd.anser-web-certificate-issue-initiation' => ['cii'],
         'application/vnd.anser-web-funds-transfer-initiation' => ['fti'],
