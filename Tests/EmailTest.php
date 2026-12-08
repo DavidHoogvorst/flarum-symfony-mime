@@ -11,14 +11,17 @@
 
 namespace Symfony\Component\Mime\Tests;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\ExpectationFailedException;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\Exception\LogicException;
+use Symfony\Component\Mime\Group;
 use Symfony\Component\Mime\Part\DataPart;
 use Symfony\Component\Mime\Part\File;
 use Symfony\Component\Mime\Part\Multipart\AlternativePart;
+use Symfony\Component\Mime\Part\Multipart\FormDataPart;
 use Symfony\Component\Mime\Part\Multipart\MixedPart;
 use Symfony\Component\Mime\Part\Multipart\RelatedPart;
 use Symfony\Component\Mime\Part\TextPart;
@@ -31,8 +34,77 @@ use Symfony\Component\Serializer\Normalizer\ObjectNormalizer;
 use Symfony\Component\Serializer\Normalizer\PropertyNormalizer;
 use Symfony\Component\Serializer\Serializer;
 
+class EmailTestToStringGadget
+{
+    public static bool $fired = false;
+
+    public function __toString(): string
+    {
+        self::$fired = true;
+
+        return '';
+    }
+}
+
 class EmailTest extends TestCase
 {
+    #[DataProvider('provideTrampolineSlots')]
+    public function testUnserializeRejectsObjectInTypedCharsetProperty(int $slot)
+    {
+        $email = new Email();
+        $email->text('text body');
+        $email->html('html body');
+        $data = $email->__serialize();
+        $data[$slot] = new EmailTestToStringGadget();
+        $payload = \sprintf('O:%d:"%s":%d:{', \strlen(Email::class), Email::class, \count($data));
+        foreach ($data as $key => $value) {
+            $payload .= serialize($key).serialize($value);
+        }
+        $payload .= '}';
+        EmailTestToStringGadget::$fired = false;
+
+        try {
+            unserialize($payload);
+            $this->fail('Expected BadMethodCallException.');
+        } catch (\BadMethodCallException $e) {
+        }
+
+        $this->assertFalse(EmailTestToStringGadget::$fired, '__toString gadget must not fire during unserialize');
+    }
+
+    public static function provideTrampolineSlots(): iterable
+    {
+        // [text, textCharset, html, htmlCharset, attachments, parentData]
+        yield 'textCharset' => [1];
+        yield 'htmlCharset' => [3];
+    }
+
+    #[DataProvider('provideNonStringCharsets')]
+    public function testUnserializeRejectsNonStringCharset(int $slot, mixed $value)
+    {
+        $email = new Email();
+        $email->text('text body');
+        $email->html('html body');
+        $data = $email->__serialize();
+        $data[$slot] = $value;
+        $payload = \sprintf('O:%d:"%s":%d:{', \strlen(Email::class), Email::class, \count($data));
+        foreach ($data as $key => $v) {
+            $payload .= serialize($key).serialize($v);
+        }
+
+        $this->expectException(\BadMethodCallException::class);
+
+        unserialize($payload.'}');
+    }
+
+    public static function provideNonStringCharsets(): iterable
+    {
+        foreach (['textCharset' => 1, 'htmlCharset' => 3] as $name => $slot) {
+            yield $name.' int' => [$slot, 123];
+            yield $name.' object' => [$slot, new \stdClass()];
+        }
+    }
+
     public function testSubject()
     {
         $e = new Email();
@@ -135,6 +207,27 @@ class EmailTest extends TestCase
         $e->replyTo('lucas@symfony.com');
         $e->replyTo($caramel);
         $this->assertSame([$caramel], $e->getReplyTo());
+    }
+
+    public function testToWithAnEmptyGroup()
+    {
+        $e = (new Email())->from('fabien@symfony.com')->bcc('helene@symfony.com')->text('content');
+        $e->getHeaders()->addMailboxListHeader('To', [$group = new Group('undisclosed-recipients')]);
+
+        $this->assertSame([], $e->getTo());
+        $this->assertSame([$group], $e->getHeaders()->get('To')->getAddressList());
+        $this->assertSame('To: undisclosed-recipients:;', $e->getHeaders()->get('To')->toString());
+
+        $e->ensureValidity();
+    }
+
+    public function testGetToFlattensTheGroups()
+    {
+        $e = (new Email())->from('fabien@symfony.com');
+        $e->getHeaders()->addMailboxListHeader('To', [new Group('Board', [$chair = new Address('chair@symfony.com')]), $observer = new Address('observer@symfony.com')]);
+
+        $this->assertSame([$chair, $observer], $e->getTo());
+        $this->assertSame('To: Board: chair@symfony.com;, observer@symfony.com', $e->getHeaders()->get('To')->toString());
     }
 
     public function testTo()
@@ -464,6 +557,96 @@ class EmailTest extends TestCase
         $this->assertStringMatchesFormat('<div background=3D"cid:%s@symfony"></div>', $parts[0]->bodyToString());
     }
 
+    public function testInlinedPartReferencedViaCidPreservesFilename()
+    {
+        $image = fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r');
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('html content <img src="cid:logo-image.gif">');
+        $e->addPart((new DataPart($image, 'logo-image.gif'))->asInline());
+
+        $body = $e->getBody();
+        $this->assertInstanceOf(RelatedPart::class, $body);
+        $parts = $body->getParts();
+        $inlinePart = $parts[1];
+
+        $this->assertSame('logo-image.gif', $inlinePart->getName());
+        $headers = $inlinePart->getPreparedHeaders()->toString();
+        $this->assertStringContainsString('name=logo-image.gif', $headers);
+        $this->assertStringNotContainsString('name='.$inlinePart->getContentId(), $headers);
+    }
+
+    public function testInlinedPartWithZeroName()
+    {
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('<img src="cid:0">');
+        $part = new DataPart('content', '0', 'image/gif');
+        $e->addPart($part->asInline());
+
+        $this->assertInlinedImagesAreReferencedViaTheirContentId($e, 1);
+        $this->assertSame('0', $part->getName());
+    }
+
+    public function testGenerateBodyWithInlinedImagesWhoseCidNamesArePrefixesOfEachOther()
+    {
+        // "logo" is a strict prefix of "logo_2", the shorter one is added first
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('html content <img src="cid:logo"> <img src="cid:logo_2">');
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo'))->asInline());
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo_2'))->asInline());
+        $this->assertInlinedImagesAreReferencedViaTheirContentId($e, 2);
+
+        // same pair, the longer one is added first
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('html content <img src="cid:logo"> <img src="cid:logo_2">');
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo_2'))->asInline());
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo'))->asInline());
+        $this->assertInlinedImagesAreReferencedViaTheirContentId($e, 2);
+    }
+
+    public function testGenerateBodyWithInlinedImagesWhoseCidNamesAreNested()
+    {
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('html content <img src="cid:logo"> <img src="cid:logo_2"> <img src="cid:logo_2_3">');
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo'))->asInline());
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo_2'))->asInline());
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo_2_3'))->asInline());
+        $this->assertInlinedImagesAreReferencedViaTheirContentId($e, 3);
+    }
+
+    public function testGenerateBodyWithInlinedImagesWhoseCidNamesDoNotCollide()
+    {
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('html content <img src="cid:one.gif"> <img src="cid:two.gif">');
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'one.gif'))->asInline());
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'two.gif'))->asInline());
+        $this->assertInlinedImagesAreReferencedViaTheirContentId($e, 2);
+    }
+
+    public function testGenerateBodyWithInlinedImageReferencedByAContentIdPrefixedByAnotherName()
+    {
+        $e = (new Email())->from('me@example.com')->to('you@example.com');
+        $e->html('html content <img src="cid:logo"> <img src="cid:logo@example.com">');
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r'), 'logo'))->asInline());
+        $e->addPart((new DataPart(fopen(__DIR__.'/Fixtures/mimetypes/test.gif', 'r')))->setContentId('logo@example.com')->asInline());
+        $this->assertInlinedImagesAreReferencedViaTheirContentId($e, 2);
+    }
+
+    private function assertInlinedImagesAreReferencedViaTheirContentId(Email $e, int $expectedImages): void
+    {
+        $body = $e->getBody();
+        $this->assertInstanceOf(RelatedPart::class, $body);
+        $parts = $body->getParts();
+        $htmlPart = array_shift($parts);
+        $this->assertCount($expectedImages, $parts);
+
+        $contentIds = array_map(static fn (DataPart $part) => $part->getContentId(), $parts);
+        $this->assertSame($expectedImages, preg_match_all('/cid:([^"\s>]++)/', $htmlPart->getBody(), $matches));
+        foreach ($matches[1] as $contentId) {
+            $this->assertContains($contentId, $contentIds, \sprintf('"cid:%s" does not reference any related part.', $contentId));
+        }
+        $this->assertCount($expectedImages, array_unique($matches[1]), 'Several references point to the same related part.');
+    }
+
     private function generateSomeParts(): array
     {
         $text = new TextPart('text content');
@@ -543,7 +726,7 @@ class EmailTest extends TestCase
                         "subtype": "octet-stream",
                         "disposition": "attachment",
                         "name": "test.txt",
-                        "encoding": "base64",
+                        "encoding": null,
                         "headers": [],
                         "class": "Symfony\\\Component\\\Mime\\\Part\\\DataPart"
                     }
@@ -564,7 +747,8 @@ class EmailTest extends TestCase
                         }
                     ]
                 },
-                "body": null
+                "body": null,
+                "class": "Symfony\\\Component\\\Mime\\\Email"
             }
             EOF;
 
@@ -588,6 +772,53 @@ class EmailTest extends TestCase
         $expected->from('fabien@symfony.com');
         $this->assertEquals($expected->getHeaders(), $n->getHeaders());
         $this->assertEquals($expected->getBody(), $n->getBody());
+    }
+
+    public function testSymfonySerializeKeepsDefaultEncodingInForms()
+    {
+        $e = new Email();
+        $e->to('you@example.com');
+        $e->text('Text content');
+        $e->addPart(new DataPart('Some Text file', 'default.txt'));
+        $e->addPart(new DataPart('Some Text file', 'explicit.txt', null, 'base64'));
+
+        $serializer = self::createMimeSerializer();
+        $n = $serializer->deserialize($serializer->serialize($e, 'json'), Email::class, 'json');
+        [$default, $explicit] = (new FormDataPart($n->getAttachments()))->getParts();
+
+        $this->assertSame('8bit', $default->getPreparedHeaders()->getHeaderBody('Content-Transfer-Encoding'));
+        $this->assertSame('base64', $explicit->getPreparedHeaders()->getHeaderBody('Content-Transfer-Encoding'));
+    }
+
+    public function testSymfonyDeserializeKeepsEncodingOfPayloadNormalizedBeforeSymfony82()
+    {
+        $e = new Email();
+        $e->to('you@example.com');
+        $e->text('Text content');
+        $e->addPart(new DataPart('Some Text file', 'default.txt'));
+
+        $serializer = self::createMimeSerializer();
+        // payloads normalized before Symfony 8.2 contain the resolved encoding, which cannot be told apart from an explicit one
+        $json = str_replace('"encoding":null', '"encoding":"base64"', $serializer->serialize($e, 'json'), $count);
+        $this->assertSame(1, $count);
+
+        $n = $serializer->deserialize($json, Email::class, 'json');
+        [$part] = (new FormDataPart($n->getAttachments()))->getParts();
+
+        $this->assertSame('base64', $part->getPreparedHeaders()->getHeaderBody('Content-Transfer-Encoding'));
+    }
+
+    private static function createMimeSerializer(): Serializer
+    {
+        $extractor = new PhpDocExtractor();
+        $propertyNormalizer = new PropertyNormalizer(null, null, $extractor);
+
+        return new Serializer([
+            new ArrayDenormalizer(),
+            new MimeMessageNormalizer($propertyNormalizer),
+            new ObjectNormalizer(null, null, null, $extractor),
+            $propertyNormalizer,
+        ], [new JsonEncoder()]);
     }
 
     public function testMissingHeaderDoesNotThrowError()

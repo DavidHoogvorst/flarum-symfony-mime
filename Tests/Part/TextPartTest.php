@@ -11,6 +11,7 @@
 
 namespace Symfony\Component\Mime\Tests\Part;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Mime\Encoder\ContentEncoderInterface;
 use Symfony\Component\Mime\Exception\InvalidArgumentException;
@@ -21,8 +22,97 @@ use Symfony\Component\Mime\Header\UnstructuredHeader;
 use Symfony\Component\Mime\Part\File;
 use Symfony\Component\Mime\Part\TextPart;
 
+class TextPartTestToStringGadget
+{
+    public static bool $fired = false;
+
+    public function __toString(): string
+    {
+        self::$fired = true;
+
+        return '';
+    }
+}
+
 class TextPartTest extends TestCase
 {
+    #[DataProvider('provideTrampolineKeys')]
+    public function testUnserializeRejectsObjectInTypedStringProperty(string $key)
+    {
+        $template = (new TextPart('body content'))->__serialize();
+        $template[$key] = new TextPartTestToStringGadget();
+        $payload = \sprintf('O:%d:"%s":%d:{', \strlen(TextPart::class), TextPart::class, \count($template));
+        foreach ($template as $k => $v) {
+            $payload .= serialize($k).serialize($v);
+        }
+        $payload .= '}';
+        TextPartTestToStringGadget::$fired = false;
+
+        try {
+            unserialize($payload);
+            $this->fail('Expected BadMethodCallException.');
+        } catch (\BadMethodCallException $e) {
+        }
+
+        $this->assertFalse(TextPartTestToStringGadget::$fired, '__toString gadget must not fire during unserialize');
+    }
+
+    public static function provideTrampolineKeys(): iterable
+    {
+        yield ['charset'];
+        yield ['subtype'];
+        yield ['disposition'];
+        yield ['name'];
+        yield ['encoding'];
+    }
+
+    #[DataProvider('provideLegacyEncodings')]
+    public function testUnserializePayloadWithoutExplicitEncodingKeepsEncoding(?string $encoding, string $expected)
+    {
+        // payloads serialized before Symfony 8.2 have no "explicitEncoding" key
+        $original = new TextPart('content', 'utf-8', 'plain', $encoding);
+        $data = $original->__serialize();
+        unset($data['explicitEncoding']);
+        $part = (new \ReflectionClass(TextPart::class))->newInstanceWithoutConstructor();
+        $part->__unserialize($data);
+
+        $this->assertSame($expected, $part->getPreparedHeaders()->getHeaderBody('Content-Transfer-Encoding'));
+        $this->assertSame($original->bodyToString(), $part->bodyToString());
+    }
+
+    public static function provideLegacyEncodings(): iterable
+    {
+        yield 'default' => [null, 'quoted-printable'];
+        yield 'explicit default' => ['quoted-printable', 'quoted-printable'];
+        yield 'explicit other' => ['base64', 'base64'];
+    }
+
+    #[DataProvider('provideNonStringValues')]
+    public function testUnserializeRejectsNonStringValue(string $key, mixed $value)
+    {
+        $template = (new TextPart('body content'))->__serialize();
+        $template[$key] = $value;
+        $payload = \sprintf('O:%d:"%s":%d:{', \strlen(TextPart::class), TextPart::class, \count($template));
+        foreach ($template as $k => $v) {
+            $payload .= serialize($k).serialize($v);
+        }
+
+        $this->expectException(\BadMethodCallException::class);
+
+        unserialize($payload.'}');
+    }
+
+    public static function provideNonStringValues(): iterable
+    {
+        foreach (['charset', 'subtype', 'disposition', 'name', 'encoding'] as $key) {
+            yield $key.' int' => [$key, 123];
+            yield $key.' object' => [$key, new \stdClass()];
+        }
+
+        yield 'subtype null' => ['subtype', null];
+        yield 'encoding null' => ['encoding', null];
+    }
+
     public function testConstructor()
     {
         $p = new TextPart('content');
@@ -48,6 +138,33 @@ class TextPartTest extends TestCase
         $this->assertEquals('content', $p->bodyToString());
         $this->assertEquals('content', implode('', iterator_to_array($p->bodyToIterable())));
         fclose($f);
+    }
+
+    #[DataProvider('provideResourceBodies')]
+    public function testResourceBody(string $body)
+    {
+        $f = fopen('php://memory', 'r+', false);
+
+        try {
+            fwrite($f, $body);
+            rewind($f);
+            $p = new TextPart($f);
+
+            $this->assertSame($body, $p->getBody());
+            $this->assertSame($body, $p->bodyToString());
+            $this->assertSame($body, implode('', iterator_to_array($p->bodyToIterable())));
+            $this->assertSame($body, unserialize(serialize($p))->getBody());
+        } finally {
+            fclose($f);
+        }
+    }
+
+    public static function provideResourceBodies(): iterable
+    {
+        yield 'empty' => [''];
+        yield 'zero' => ['0'];
+        yield 'multiple zeros' => ['00'];
+        yield 'non-empty' => ['content'];
     }
 
     public function testConstructorWithFile()
@@ -89,6 +206,21 @@ class TextPartTest extends TestCase
         ), $p->getPreparedHeaders());
     }
 
+    public function testZeroName()
+    {
+        $p = (new TextPart('content'))->setName('0')->setDisposition('attachment');
+        $headers = $p->getPreparedHeaders();
+
+        $this->assertSame('0', $headers->getHeaderParameter('Content-Type', 'name'));
+        $this->assertSame('0', $headers->getHeaderParameter('Content-Disposition', 'name'));
+
+        $p->setDisposition('form-data');
+        $headers = $p->getPreparedHeaders();
+
+        $this->assertSame('', $headers->getHeaderParameter('Content-Type', 'name'));
+        $this->assertSame('0', $headers->getHeaderParameter('Content-Disposition', 'name'));
+    }
+
     public function testEncoding()
     {
         $p = new TextPart('content', 'utf-8', 'plain', 'base64');
@@ -100,10 +232,35 @@ class TextPartTest extends TestCase
         ), $p->getPreparedHeaders());
     }
 
+    public function testBinaryEncoding()
+    {
+        $body = "raw\x00binary\x01payload";
+        $p = new TextPart($body, null, 'plain', 'binary');
+        $this->assertSame($body, $p->bodyToString());
+        $this->assertSame($body, implode('', iterator_to_array($p->bodyToIterable())));
+        $this->assertEquals(new Headers(
+            new ParameterizedHeader('Content-Type', 'text/plain'),
+            new UnstructuredHeader('Content-Transfer-Encoding', 'binary')
+        ), $p->getPreparedHeaders());
+    }
+
+    public function testBinaryEncodingWithResourceContainingHighBytes()
+    {
+        $body = "\xFF\xFE\x80\x00\x7F\xC3\xA9";
+        $f = fopen('php://memory', 'r+', false);
+        fwrite($f, $body);
+        rewind($f);
+
+        $p = new TextPart($f, null, 'plain', 'binary');
+        $this->assertSame($body, $p->bodyToString());
+        $this->assertSame($body, implode('', iterator_to_array($p->bodyToIterable())));
+        fclose($f);
+    }
+
     public function testCustomEncoderNeedsToRegisterFirst()
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('The encoding must be one of "quoted-printable", "base64", "8bit", "upper_encoder" ("this_encoding_does_not_exist" given).');
+        $this->expectExceptionMessage('The encoding must be one of "quoted-printable", "base64", "8bit", "binary", "upper_encoder" ("this_encoding_does_not_exist" given).');
 
         $upperEncoder = $this->createStub(ContentEncoderInterface::class);
         $upperEncoder->method('getName')->willReturn('upper_encoder');
@@ -171,5 +328,29 @@ class TextPartTest extends TestCase
         $n = unserialize(serialize($p));
         $this->assertEquals($expected->toString(), $p->toString());
         $this->assertEquals($expected->toString(), $n->toString());
+    }
+
+    public function testSetContentTypeParameter()
+    {
+        $p = (new TextPart('BEGIN:VCALENDAR', 'utf-8', 'calendar', '8bit'))
+            ->setContentTypeParameter('method', 'REQUEST')
+            ->setContentTypeParameter('component', 'VEVENT');
+
+        $this->assertSame('calendar', $p->getMediaSubtype());
+        $this->assertSame(
+            'Content-Type: text/calendar; method=REQUEST; component=VEVENT; charset=utf-8',
+            $p->getPreparedHeaders()->get('Content-Type')->toString()
+        );
+    }
+
+    public function testSetContentTypeParameterOverwritesAndSurvivesSerialization()
+    {
+        $p = (new TextPart('content'))->setContentTypeParameter('method', 'PUBLISH');
+        $p->setContentTypeParameter('method', 'REQUEST');
+
+        $n = unserialize(serialize($p));
+
+        $this->assertStringContainsString('method=REQUEST', $n->getPreparedHeaders()->get('Content-Type')->toString());
+        $this->assertStringNotContainsString('PUBLISH', $n->getPreparedHeaders()->get('Content-Type')->toString());
     }
 }

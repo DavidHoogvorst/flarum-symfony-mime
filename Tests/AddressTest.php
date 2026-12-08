@@ -39,6 +39,125 @@ class AddressTest extends TestCase
         new Address('fab   pot@symfony.com');
     }
 
+    #[DataProvider('provideValidAddresses')]
+    public function testConstructorWithValidAddress(string $address)
+    {
+        $this->assertSame($address, (new Address($address))->getAddress());
+    }
+
+    public static function provideValidAddresses(): iterable
+    {
+        yield ['user@example.com'];
+        yield ['first.last+tag@mail.example.co.uk'];
+        yield ['o_k-1@a-b.io'];
+        yield ['0123456789abcdef0123456789abcdef@example.com'];
+        yield ["o'brien@example.com"];
+        yield ['user@localhost'];
+        yield ['user@[127.0.0.1]'];
+    }
+
+    #[DataProvider('provideInvalidAddresses')]
+    public function testConstructorWithInvalidAddresses(string $address)
+    {
+        $this->expectException(RfcComplianceException::class);
+
+        new Address($address);
+    }
+
+    public static function provideInvalidAddresses(): iterable
+    {
+        yield ['a..b@example.com'];
+        yield ['.a@example.com'];
+        yield ['a.@example.com'];
+        yield ['a@-example.com'];
+        yield ['a@example-.com'];
+        yield ['a@example..com'];
+        yield ['a@.example.com'];
+        yield ['a@example.com.'];
+        yield ['@example.com'];
+        yield ['a@'];
+    }
+
+    public function testConstructorWithUnquotedAtSignInLocalPart()
+    {
+        $this->expectException(RfcComplianceException::class);
+        $this->expectExceptionMessage('Email "em@il@example.test" does not comply with addr-spec of RFC 5322.');
+        new Address('em@il@example.test');
+    }
+
+    public function testConstructorWithQuotedAtSignInLocalPart()
+    {
+        $a = new Address('"em@il"@example.test');
+        $this->assertSame('"em@il"@example.test', $a->getAddress());
+    }
+
+    public function testConstructorWithAtSignInDomainLiteral()
+    {
+        $a = new Address('user@[em@il]');
+        $this->assertSame('user@[em@il]', $a->getAddress());
+    }
+
+    public function testConstructorWithUnquotedAtSignInLocalPartAndDomainLiteral()
+    {
+        $this->expectException(RfcComplianceException::class);
+        new Address('em@il@[example]');
+    }
+
+    public function testConstructorWithQuotedAtSignInLocalPartAndDomainLiteral()
+    {
+        $a = new Address('"em@il"@[em@il]');
+        $this->assertSame('"em@il"@[em@il]', $a->getAddress());
+    }
+
+    public function testConstructorWithAnAtSignInACommentInTheDomain()
+    {
+        $a = new Address('user@example(c@mment).test');
+        $this->assertSame('user@example(c@mment).test', $a->getAddress());
+    }
+
+    #[DataProvider('provideAddressesWithControlCharacters')]
+    public function testConstructorRejectsControlCharactersInAddress(string $address)
+    {
+        $this->expectException(InvalidArgumentException::class);
+        new Address($address);
+    }
+
+    public static function provideAddressesWithControlCharacters(): iterable
+    {
+        yield 'CRLF in quoted-string' => ["\"x\r\nBcc: attacker@evil\"@example.com"];
+        yield 'CR only' => ["foo\r@example.com"];
+        yield 'LF only' => ["foo\n@example.com"];
+        yield 'NUL byte' => ["foo\x00@example.com"];
+        yield 'HTAB' => ["foo\t@example.com"];
+        yield 'DEL (0x7F)' => ["foo\x7F@example.com"];
+        yield 'control char in domain' => ["foo@example\x01.com"];
+    }
+
+    #[DataProvider('provideNamesWithControlCharacters')]
+    public function testConstructorStripsControlCharactersFromName(string $name)
+    {
+        $a = new Address('fabien@symfony.com', $name);
+        $this->assertSame('ab', $a->getName());
+        $this->assertSame('"ab" <fabien@symfony.com>', $a->toString());
+    }
+
+    public function testConstructorKeepsTheOnlyControlCharacterLegalInAPhrase()
+    {
+        $a = new Address('fabien@symfony.com', "Jean\tDupont");
+        $this->assertSame("Jean\tDupont", $a->getName());
+    }
+
+    public static function provideNamesWithControlCharacters(): iterable
+    {
+        yield 'NUL byte' => ["a\x00b"];
+        yield 'SOH (0x01)' => ["a\x01b"];
+        yield 'LF' => ["a\nb"];
+        yield 'CR' => ["a\rb"];
+        yield 'VT (0x0B)' => ["a\x0Bb"];
+        yield 'US (0x1F)' => ["a\x1Fb"];
+        yield 'DEL (0x7F)' => ["a\x7Fb"];
+    }
+
     public function testCreate()
     {
         $this->assertSame($a = new Address('fabien@symfony.com'), Address::create($a));
@@ -165,5 +284,20 @@ class AddressTest extends TestCase
     {
         $address = new Address('fabien@symfony.com', 'Fabien, "Potencier');
         $this->assertSame('"Fabien, \"Potencier" <fabien@symfony.com>', $address->toString());
+    }
+
+    public function testEncodeNameIfNameContainsBackslashes()
+    {
+        $address = new Address('fabien@symfony.com', 'Fabien \ "Potencier');
+        $this->assertSame('"Fabien \\\\ \"Potencier" <fabien@symfony.com>', $address->toString());
+
+        $address = new Address('fabien@symfony.com', 'Fabien\\');
+        $this->assertSame('"Fabien\\\\" <fabien@symfony.com>', $address->toString());
+    }
+
+    public function testEncodeNameIfNameIsNotValidUtf8()
+    {
+        $address = new Address('fabien@symfony.com', "Fabien \xB1 \\ Potencier");
+        $this->assertSame("\"Fabien \xB1 \\\\ Potencier\" <fabien@symfony.com>", $address->toString());
     }
 }
